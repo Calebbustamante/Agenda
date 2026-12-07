@@ -63,7 +63,7 @@ input,select{width:100%;font:inherit;color:var(--tx);background:var(--bg);border
 .acts{display:flex;gap:10px;margin-top:16px}
 .btn{flex:1;padding:12px;border-radius:12px;border:1px solid var(--line);background:none}
 .btn.p{background:var(--acc);color:var(--acctx);border-color:var(--acc);font-weight:600}
-.sync{font-size:.72rem;color:var(--mut)}
+.sync{font-size:.72rem;color:var(--mut);cursor:pointer;text-decoration:underline dotted}
 .toast{position:fixed;left:16px;right:16px;top:calc(12px + env(safe-area-inset-top,0px));max-width:528px;margin:0 auto;background:var(--tx);color:var(--bg);padding:12px 14px;border-radius:12px;z-index:30;display:none;box-shadow:0 6px 18px rgba(0,0,0,.3)}
 .toast.on{display:block}
 .hint{font-size:.72rem;color:var(--mut);margin-top:4px}
@@ -86,6 +86,7 @@ input,select{width:100%;font:inherit;color:var(--tx);background:var(--bg);border
 <main>
   <div class="top"><div><h1>📅 Mi Agenda</h1><div class="sync" id="sync">Solo en este dispositivo</div></div><div style="display:flex;gap:8px"><button class="ic" id="bell" aria-label="Activar notificaciones">🔔</button><button class="ic" id="theme" aria-label="Cambiar tema">◐</button></div></div>
   <div class="toast" id="toast" role="status"></div>
+  <input type="file" id="bk-file" accept="application/json,.json" hidden>
   <div class="tabs"><button class="tab on" data-t="a">Agenda</button><button class="tab" data-t="r">Resumen</button></div>
   <div id="v-agenda">
   <div class="cal">
@@ -121,10 +122,13 @@ const col=k=>(CATS.find(x=>x.k===k)||CATS[0]).c;
 const KEY="agenda-items-v1";
 let items=[];
 try{items=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){items=[]}
+let autoBk=false;
+try{autoBk=localStorage.getItem("agenda-autobk")==="1"}catch(e){}
 let dbRef=null;
 const clone=o=>JSON.parse(JSON.stringify(o));
 const persist=()=>{
   try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){}
+  if(autoBk)scheduleBackup();
   if(dbRef){dbRef.set({items:clone(items),updated:Date.now()}).catch(()=>{$("sync").textContent="⚠ Sin conexión"})}
 };
 const iso=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
@@ -232,32 +236,36 @@ $("bell").onclick=async()=>{
 };
 setInterval(checkRem,20000);
 
-/* Sincronización entre dispositivos (misma cuenta) */
-(async()=>{
-  try{
-    if(!window.claude)return;
-    const [db,user]=await Promise.all([claude.use("db"),claude.use("user")]);
-    if(!db||!user)return;
-    const id=await user.id();
-    if(!id)return;
-    const ref=db.collection("data/users/"+id).doc("agenda");
-    let first=true;
-    ref.onSnapshot(s=>{
-      const remote=s.exists?clone(s.data().items||[]):[];
-      if(first){
-        first=false;dbRef=ref;
-        const map=new Map(remote.map(i=>[i.id,i]));
-        let add=false;
-        items.forEach(i=>{if(!map.has(i.id)){map.set(i.id,i);add=true}});
-        items=[...map.values()];
-        if(add||!s.exists)ref.set({items:clone(items),updated:Date.now()}).catch(()=>{});
-      }else{items=remote}
-      try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){}
-      $("sync").textContent="☁ Sincronizado";
-      render();checkRem();
-    },()=>{$("sync").textContent="Solo en este dispositivo"});
-  }catch(e){}
-})();
+/* Sincronización entre dispositivos (Firebase, ver sync.js) */
+window.attachAgendaSync=function(ref){
+  let first=true;
+  const un=ref.onSnapshot(s=>{
+    const remote=s.exists?clone(s.data().items||[]):[];
+    if(first){
+      first=false;dbRef=ref;
+      const map=new Map(remote.map(i=>[i.id,i]));
+      let add=false;
+      items.forEach(i=>{if(!map.has(i.id)){map.set(i.id,i);add=true}});
+      items=[...map.values()];
+      if(add||!s.exists)ref.set({items:clone(items),updated:Date.now()}).catch(()=>{});
+    }else{items=remote}
+    try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){}
+    $("sync").textContent="☁ Sincronizado";
+    render();checkRem();
+  },()=>{$("sync").textContent="⚠ Sin conexión con la nube"});
+  return()=>{try{un()}catch(e){}dbRef=null;$("sync").textContent="Solo en este dispositivo"};
+};
+
+/* Respaldo en archivo .json */
+function downloadBackup(){
+  const d=new Date(), hm=String(d.getHours()).padStart(2,"0")+String(d.getMinutes()).padStart(2,"0");
+  const blob=new Blob([JSON.stringify({app:"agenda",version:1,exportado:d.toISOString(),items},null,2)],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  a.download="agenda-respaldo-"+iso(d)+"-"+hm+".json";
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+}
+function scheduleBackup(){clearTimeout(scheduleBackup.h);scheduleBackup.h=setTimeout(downloadBackup,3000)}
 
 /* Pestaña Resumen */
 const cmp=(a,b)=>(a.date+(a.time||"99")).localeCompare(b.date+(b.time||"99"));
@@ -280,6 +288,7 @@ function renderRes(){
   h+=`<div class="box"><h2>Por categoría</h2>${CATS.map(c=>{const n=items.filter(x=>x.cat===c.k).length;return `<div class="crow"><span>${c.k}</span><div class="pb"><i style="width:${n*100/mx}%;background:${c.c}"></i></div><span>${n}</span></div>`}).join("")}</div>`;
   if(late.length)h+=`<div class="box"><h2 class="late">Atrasados (${late.length})</h2>${rows(late,true)}</div>`;
   h+=`<div class="box"><h2>Próximos pendientes</h2>${prox.length?rows(prox,false):'<div class="empty" style="padding:12px 0">No tienes pendientes por delante.</div>'}</div>`;
+  h+=`<div class="box"><h2>Respaldo</h2><div class="acts" style="margin-top:0"><button class="btn" data-bk="now">Descargar .json</button><button class="btn" data-bk="imp">Importar</button></div><div class="acts"><button class="btn${autoBk?" p":""}" data-bk="auto">Respaldo automático: ${autoBk?"activado":"desactivado"}</button></div><div class="hint">Con el automático, cada cambio descarga un archivo agenda-respaldo-….json en tu teléfono (carpeta Descargas).</div></div>`;
   $("v-res").innerHTML=h;
 }
 const _render=render;
@@ -289,10 +298,40 @@ function setTab(t){
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.t===t));
 }
 document.querySelector(".tabs").onclick=e=>{const b=e.target.closest(".tab");if(b)setTab(b.dataset.t)};
-$("v-res").onclick=e=>{const ed=e.target.closest("[data-e]");if(ed){const it=items.find(i=>i.id===ed.dataset.e);if(it)openForm(it)}};
+$("v-res").onclick=e=>{
+  const bk=e.target.closest("[data-bk]");
+  if(bk){
+    const k=bk.dataset.bk;
+    if(k==="now"){downloadBackup();toast("Respaldo descargado.")}
+    else if(k==="imp")$("bk-file").click();
+    else{
+      autoBk=!autoBk;
+      try{localStorage.setItem("agenda-autobk",autoBk?"1":"0")}catch(_){}
+      if(autoBk)downloadBackup();
+      renderRes();
+      toast(autoBk?"Respaldo automático activado: se descargará un archivo tras cada cambio.":"Respaldo automático desactivado.");
+    }
+    return;
+  }
+  const ed=e.target.closest("[data-e]");
+  if(ed){const it=items.find(i=>i.id===ed.dataset.e);if(it)openForm(it)}
+};
+$("bk-file").onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const d=JSON.parse(await f.text());
+    const arr=Array.isArray(d)?d:d.items;
+    if(!Array.isArray(arr))throw 0;
+    const ids=new Set(items.map(i=>i.id));let n=0;
+    arr.forEach(i=>{if(i&&i.id&&i.title&&i.date&&!ids.has(i.id)){items.push(i);ids.add(i.id);n++}});
+    persist();render();toast("Importados "+n+" evento"+(n===1?"":"s")+".");
+  }catch(err){toast("El archivo no es un respaldo válido.")}
+  e.target.value="";
+};
 
 render();checkRem();
 if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{}))}
 </script>
+<script type="module" src="sync.js"></script>
 </body>
 </html>
